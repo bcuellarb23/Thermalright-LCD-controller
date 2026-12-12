@@ -13,25 +13,28 @@ const (
 	HWMonDefaultPath = "/sys/class/hwmon/hwmon*"
 )
 
-type CPUStats struct {
-	Total uint64
-	Idle  uint64
-}
-
 // Snapshot will store the values needed to display in the LCD
 type Snapshot struct {
-	CPUTempC int
-	GPUTempC int
-	CPUUsage int
+	// CPU values taken from CPU file
+	CPUTempC uint64
+	CPUUsage uint64
+	CPUFreq  uint64
+	CPUPower uint64
+
+	// GPU values taken from GPU file
+	GPUTempC uint64
+	GPUUsage uint64
+	GPUFreq  uint64
+	GPUPower uint64
 }
 
 // Read the file at the path and return an int
-func readIntFile(path string) (int64, error) {
+func readIntFile(path string) (uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}
-	return strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
 }
 
 // Find HWMon directories

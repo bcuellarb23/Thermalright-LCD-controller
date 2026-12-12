@@ -10,6 +10,12 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
+// This file is in charge of reading and populate all the metrics reade from the GPU:
+// GPU Temp
+// GPU usage
+// GPU frequency
+// GPU power
+
 // gpuTempReader truct will store gpu states for the reading
 type gpuTempReader struct {
 	useNVML   bool

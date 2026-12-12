@@ -10,14 +10,20 @@ import (
 	"time"
 )
 
-// Read CPU temperature in Celcius
-func ReadCPUTempC() (int, error) {
+// This File is in charge to read and populate all the matrict taken from the CPU readings:
+// CPU Temp
+// CPU usage
+// CPU frequency
+// CPU power
+
+// Read CPU temperature in Celcius This function returns CPU Temp field and must be called in metrics
+func ReadCPUTempC() (uint64, error) {
 	if dir, err := findHWMonByNames("coretemp", "k10temp", "zenpower"); err == nil {
 		inputs, _ := filepath.Glob(filepath.Join(dir, "temp*_input"))
 		if len(inputs) > 0 {
 			milliC, err := readIntFile(inputs[0])
 			if err == nil {
-				return int(milliC / 1000), nil
+				return uint64(milliC / 1000), nil
 			}
 		}
 	}
@@ -30,9 +36,10 @@ func ReadCPUTempC() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int(milliC / 1000), nil
+	return uint64(milliC / 1000), nil
 }
 
+// CPU Usage in %
 // CPUUsageTracker is an struct that will have states for the usage calculation
 type CPUUsageTracker struct {
 	prevTotal uint64
@@ -40,11 +47,18 @@ type CPUUsageTracker struct {
 	hasPrev   bool
 }
 
-func (t *CPUUsageTracker) Update(total, idle uint64) (uint64, bool) {
+// Read CPU Usage returns a uint64 needed for the snapshot in metrics
+func (t *CPUUsageTracker) ReadCPUUsage() uint64 {
+	total, idle, err := findCPUProcUsage()
+
 	if !t.hasPrev {
 		t.prevTotal = total
 		t.prevIdle = idle
 		t.hasPrev = true
+	}
+
+	if err != nil {
+		fmt.Errorf("error finding CPU proc: %w", err)
 	}
 
 	deltaTotal := total - t.prevTotal
@@ -53,11 +67,11 @@ func (t *CPUUsageTracker) Update(total, idle uint64) (uint64, bool) {
 	t.prevIdle = idle
 
 	if deltaTotal == 0 {
-		return 0, true
+		return 0
 	}
 
-	busy := (deltaTotal - deltaIdle) / uint64(deltaTotal) * 100.0
-	return busy, true
+	busy := (deltaTotal - deltaIdle) * 100 / uint64(deltaTotal)
+	return busy
 }
 
 // Reader look for the values in /proc/stat, parses the total and idle contained in the first line
@@ -74,8 +88,8 @@ func findCPUProcUsage() (uint64, uint64, error) {
 	}
 
 	fields := strings.Fields(string(firstLine))
-	if len(fields) < 0 || fields[0] != "cpu" {
-		return 0, 0, fmt.Errorf("unexpected /proc/stat cpu line: %q", string(firstLine))
+	if len(fields) < 9 || fields[0] != "cpu" {
+		return 0, 0, fmt.Errorf("unexpected /proc/stat cpu line: %q", fields[0])
 	}
 
 	var total, idle uint64
@@ -91,6 +105,21 @@ func findCPUProcUsage() (uint64, uint64, error) {
 
 	}
 	return total, idle, nil
+}
+
+// CPU Frequency reader goes here
+func readCPUFreq() (uint64, error) {
+	freqBytes, err := os.ReadFile("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+	if err != nil {
+		return 0, fmt.Errorf("error reading freq: %w", err)
+	}
+
+	freq, err := strconv.ParseUint(string(bytes.TrimSpace(freqBytes)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse uint error: %w", err)
+	}
+
+	return freq / 1000, nil
 }
 
 // CPUPowerReader has logic and data to populate the energy consumption var for the snapshot
@@ -141,31 +170,23 @@ func findRAPLPackageEnergyPath() string {
 	return fallback
 }
 
-func readUint64File(path string) (uint64, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-}
-
 func (r *CPUPowerReader) ReadWatts() (uint64, bool, error) {
 	if r.energyPath == "" {
 		return 0, false, nil
 	}
 
-	now ::= time.Now()
-	currEnergy, err := readUint64File(r.energyPath)
+	now := time.Now()
+	currEnergy, err := readIntFile(r.energyPath)
 	if err != nil {
 		if os.IsPermission(err) || os.IsNotExist(err) {
 			return 0, false, nil
 		}
-		return 0, flase, fmt.Errorf("read RAPL energy: w%", err)
+		return 0, false, fmt.Errorf("read RAPL energy: %w", err)
 	}
 
 	if !r.hasPrev {
 		r.prevEnergy = currEnergy
-		r. pevTime = now
+		r.prevTime = now
 		r.hasPrev = true
 		return 0, false, nil
 	}
@@ -177,7 +198,7 @@ func (r *CPUPowerReader) ReadWatts() (uint64, bool, error) {
 	if currEnergy >= r.prevEnergy {
 		deltaUJ = currEnergy - r.prevEnergy
 	} else if r.maxPath != "" {
-		maxUJ, maxErr := readUint64File(r.maxPath)
+		maxUJ, maxErr := readIntFile(r.maxPath)
 		if maxErr != nil {
 			r.prevEnergy = currEnergy
 			return 0, false, fmt.Errorf("read max_energy_range_uj after wrap: %w", maxErr)
@@ -192,5 +213,5 @@ func (r *CPUPowerReader) ReadWatts() (uint64, bool, error) {
 
 	// Microjoules divided by microseconds equals watts.
 	watts := float64(deltaUJ) / float64(elapsed.Microseconds())
-	return watts, true, nil
+	return uint64(watts), true, nil
 }
