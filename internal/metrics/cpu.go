@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,144 +12,212 @@ import (
 	"time"
 )
 
-// This File is in charge to read and populate all the matrict taken from the CPU readings:
-// CPU Temp
-// CPU usage
-// CPU frequency
-// CPU power
+var cpuHWMonDrivers = []string{"coretemp", "k10temp", "zenpower"}
 
-// Read CPU temperature in Celcius This function returns CPU Temp field and must be called in metrics
-func ReadCPUTempC() (uint64, error) {
-	if dir, err := findHWMonByNames("coretemp", "k10temp", "zenpower"); err == nil {
-		inputs, _ := filepath.Glob(filepath.Join(dir, "temp*_input"))
-		if len(inputs) > 0 {
-			milliC, err := readIntFile(inputs[0])
-			if err == nil {
-				return uint64(milliC / 1000), nil
-			}
+type cpuReader struct {
+	tempPath string
+	freqPath string
+	usage    *cpuUsageReader
+	power    *cpuPowerReader
+}
+
+func newCPUReader(cfg collectorConfig) *cpuReader {
+	freqPath := ""
+	if cfg.cpuFreqPath != "" {
+		if _, err := os.Stat(cfg.cpuFreqPath); err == nil {
+			freqPath = cfg.cpuFreqPath
 		}
 	}
-	zones, err := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
+
+	return &cpuReader{
+		tempPath: findCPUTempPath(cfg.hwmonGlob, cfg.thermalZoneGlob),
+		freqPath: freqPath,
+		usage:    &cpuUsageReader{statPath: cfg.procStatPath},
+		power:    newCPUPowerReader(cfg.raplGlob, cfg.now),
+	}
+}
+
+func findCPUTempPath(hwmonGlob, thermalZoneGlob string) string {
+	if path, err := findHWMonFile([]string{hwmonGlob}, cpuHWMonDrivers, "temp*_input"); err == nil {
+		return path
+	}
+	if thermalZoneGlob == "" {
+		return ""
+	}
+	zones, err := filepath.Glob(thermalZoneGlob)
 	if err != nil || len(zones) == 0 {
-		return 0, fmt.Errorf("no CPU temperature source available")
+		return ""
+	}
+	return zones[0]
+}
+
+func (r *cpuReader) snapshot() (deviceMetrics, error) {
+	var m deviceMetrics
+	var errs []error
+
+	if r.tempPath != "" {
+		tempC, err := r.readTempC()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cpu temp: %w", err))
+		} else {
+			m.tempC = tempC
+		}
 	}
 
-	milliC, err := readIntFile(zones[0])
+	if r.usage != nil {
+		usage, err := r.usage.read()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cpu usage: %w", err))
+		} else {
+			m.usage = usage
+		}
+	}
+
+	if r.freqPath != "" {
+		freqMHz, err := r.readFreqMHz()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cpu freq: %w", err))
+		} else {
+			m.freqMHz = freqMHz
+		}
+	}
+
+	if r.power != nil {
+		powerW, err := r.power.read()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cpu power: %w", err))
+		} else {
+			m.powerW = powerW
+		}
+	}
+
+	return m, errors.Join(errs...)
+}
+
+func (r *cpuReader) readTempC() (uint32, error) {
+	return readMilliTempC(r.tempPath)
+}
+
+func (r *cpuReader) readFreqMHz() (uint32, error) {
+	freqKHz, err := readUintFile(r.freqPath)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(milliC / 1000), nil
+	return clampUint32(freqKHz / 1000), nil
 }
 
-// CPU Usage in %
-// CPUUsageTracker is an struct that will have states for the usage calculation
-type CPUUsageTracker struct {
-	prevTotal uint64
-	prevIdle  uint64
-	hasPrev   bool
+type cpuUsageReader struct {
+	statPath    string
+	prevTotal   uint64
+	prevIdle    uint64
+	initialized bool
 }
 
-// Read CPU Usage returns a uint64 needed for the snapshot in metrics
-func (t *CPUUsageTracker) ReadCPUUsage() uint64 {
-	total, idle, err := findCPUProcUsage()
-
-	if !t.hasPrev {
-		t.prevTotal = total
-		t.prevIdle = idle
-		t.hasPrev = true
-	}
-
+func (r *cpuUsageReader) read() (uint32, error) {
+	total, idle, err := readCPUProcStat(r.statPath)
 	if err != nil {
-		fmt.Errorf("error finding CPU proc: %w", err)
+		return 0, err
 	}
 
-	deltaTotal := total - t.prevTotal
-	deltaIdle := idle - t.prevIdle
-	t.prevTotal = total
-	t.prevIdle = idle
-
-	if deltaTotal == 0 {
-		return 0
+	if !r.initialized {
+		r.prevTotal = total
+		r.prevIdle = idle
+		r.initialized = true
+		return 0, nil
 	}
 
-	busy := (deltaTotal - deltaIdle) * 100 / uint64(deltaTotal)
-	return busy
+	prevTotal := r.prevTotal
+	prevIdle := r.prevIdle
+	r.prevTotal = total
+	r.prevIdle = idle
+
+	if total <= prevTotal {
+		return 0, nil
+	}
+
+	deltaTotal := total - prevTotal
+	var deltaIdle uint64
+	if idle > prevIdle {
+		deltaIdle = idle - prevIdle
+	}
+	if deltaIdle >= deltaTotal {
+		return 0, nil
+	}
+
+	busy := math.Round(float64(deltaTotal-deltaIdle) * 100 / float64(deltaTotal))
+	return clampUint32(uint64(busy)), nil
 }
 
-// Reader look for the values in /proc/stat, parses the total and idle contained in the first line
-// The first line contains 8 fields to be used in the calculation, field 4th and 5th will be used for idle
-func findCPUProcUsage() (uint64, uint64, error) {
-	usageBytes, err := os.ReadFile("/proc/stat")
+// readCPUProcStat parses aggregate CPU total and idle jiffies from the first line of /proc/stat.
+// It sums fields 1..8 (user, nice, system, idle, iowait, irq, softirq, steal) and treats
+// idle (field 4) + iowait (field 5) as idle time.
+func readCPUProcStat(path string) (uint64, uint64, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, 0, fmt.Errorf("read file: %w", err)
+		return 0, 0, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	firstLine := usageBytes
-	if newLineIdx := bytes.IndexByte(usageBytes, '\n'); newLineIdx != -1 {
-		firstLine = usageBytes[:newLineIdx]
+	firstLine := data
+	if nl := bytes.IndexByte(data, '\n'); nl != -1 {
+		firstLine = data[:nl]
 	}
 
 	fields := strings.Fields(string(firstLine))
 	if len(fields) < 9 || fields[0] != "cpu" {
-		return 0, 0, fmt.Errorf("unexpected /proc/stat cpu line: %q", fields[0])
+		return 0, 0, fmt.Errorf("unexpected %s cpu line: %q", path, strings.TrimSpace(string(firstLine)))
 	}
 
 	var total, idle uint64
 	for i := 1; i < 9; i++ {
 		val, err := strconv.ParseUint(fields[i], 10, 64)
 		if err != nil {
-			return 0, 0, fmt.Errorf("parse field %d (%q): %w,", i, fields, err)
+			return 0, 0, fmt.Errorf("parse %s field %d (%q): %w", path, i, fields[i], err)
 		}
 		total += val
 		if i == 4 || i == 5 {
 			idle += val
 		}
-
 	}
+
 	return total, idle, nil
 }
 
-// CPU Frequency reader goes here
-func readCPUFreq() (uint64, error) {
-	freqBytes, err := os.ReadFile("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
-	if err != nil {
-		return 0, fmt.Errorf("error reading freq: %w", err)
-	}
-
-	freq, err := strconv.ParseUint(string(bytes.TrimSpace(freqBytes)), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse uint error: %w", err)
-	}
-
-	return freq / 1000, nil
-}
-
-// CPUPowerReader has logic and data to populate the energy consumption var for the snapshot
-type CPUPowerReader struct {
+type cpuPowerReader struct {
 	energyPath string
 	maxPath    string
 	prevEnergy uint64
 	prevTime   time.Time
-	hasPrev    bool
+	now        func() time.Time
 }
 
-func NewCPUPowerReader() *CPUPowerReader {
-	path := findRAPLPackageEnergyPath()
+func newCPUPowerReader(raplGlob string, now func() time.Time) *cpuPowerReader {
+	energyPath := findRAPLPackageEnergyPath(raplGlob)
+	if energyPath == "" {
+		return nil
+	}
+
 	maxPath := ""
-	if path != "" {
-		candidate := filepath.Join(filepath.Dir(path), "max_energy_range_uj")
-		if _, err := os.Stat(candidate); err == nil {
-			maxPath = candidate
-		}
+	candidate := filepath.Join(filepath.Dir(energyPath), "max_energy_range_uj")
+	if _, err := os.Stat(candidate); err == nil {
+		maxPath = candidate
 	}
-	return &CPUPowerReader{
-		energyPath: path,
+
+	if now == nil {
+		now = time.Now
+	}
+
+	return &cpuPowerReader{
+		energyPath: energyPath,
 		maxPath:    maxPath,
+		now:        now,
 	}
 }
 
-func findRAPLPackageEnergyPath() string {
-	matches, err := filepath.Glob("/sys/class/powercap/intel-rapl*")
+func findRAPLPackageEnergyPath(raplGlob string) string {
+	if raplGlob == "" {
+		return ""
+	}
+	matches, err := filepath.Glob(raplGlob)
 	if err != nil {
 		return ""
 	}
@@ -155,63 +225,66 @@ func findRAPLPackageEnergyPath() string {
 	var fallback string
 	for _, dir := range matches {
 		energyFile := filepath.Join(dir, "energy_uj")
-		if _, err := os.Stat(energyFile); err != nil {
+		f, err := os.Open(energyFile)
+		if err != nil {
 			continue
 		}
+		_ = f.Close()
+
 		if fallback == "" {
 			fallback = energyFile
 		}
 
-		nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
-		if err == nil && strings.TrimSpace(string(nameBytes)) == "package-0" {
+		name, err := readTrimmedFile(filepath.Join(dir, "name"))
+		if err == nil && name == "package-0" {
 			return energyFile
 		}
 	}
 	return fallback
 }
 
-func (r *CPUPowerReader) ReadWatts() (uint64, bool, error) {
-	if r.energyPath == "" {
-		return 0, false, nil
+func (r *cpuPowerReader) read() (uint32, error) {
+	if r == nil || r.energyPath == "" {
+		return 0, nil
 	}
 
-	now := time.Now()
-	currEnergy, err := readIntFile(r.energyPath)
+	now := r.now()
+	currEnergy, err := readUintFile(r.energyPath)
 	if err != nil {
-		if os.IsPermission(err) || os.IsNotExist(err) {
-			return 0, false, nil
-		}
-		return 0, false, fmt.Errorf("read RAPL energy: %w", err)
+		return 0, err
 	}
 
-	if !r.hasPrev {
+	if r.prevTime.IsZero() {
 		r.prevEnergy = currEnergy
 		r.prevTime = now
-		r.hasPrev = true
-		return 0, false, nil
+		return 0, nil
 	}
 
-	elapsed := now.Sub(r.prevTime)
+	elapsedUS := now.Sub(r.prevTime).Microseconds()
+	prevEnergy := r.prevEnergy
 	r.prevTime = now
-
-	var deltaUJ uint64
-	if currEnergy >= r.prevEnergy {
-		deltaUJ = currEnergy - r.prevEnergy
-	} else if r.maxPath != "" {
-		maxUJ, maxErr := readIntFile(r.maxPath)
-		if maxErr != nil {
-			r.prevEnergy = currEnergy
-			return 0, false, fmt.Errorf("read max_energy_range_uj after wrap: %w", maxErr)
-		}
-		deltaUJ = (maxUJ - r.prevEnergy) + currEnergy
-	}
 	r.prevEnergy = currEnergy
 
-	if elapsed <= 0 {
-		return 0, false, nil
+	if elapsedUS <= 0 {
+		return 0, nil
+	}
+
+	var deltaUJ uint64
+	if currEnergy >= prevEnergy {
+		deltaUJ = currEnergy - prevEnergy
+	} else if r.maxPath != "" {
+		maxUJ, err := readUintFile(r.maxPath)
+		if err != nil {
+			return 0, fmt.Errorf("read max_energy_range_uj: %w", err)
+		}
+		if maxUJ < prevEnergy {
+			return 0, nil
+		}
+		deltaUJ = (maxUJ - prevEnergy) + currEnergy
+	} else {
+		return 0, nil
 	}
 
 	// Microjoules divided by microseconds equals watts.
-	watts := float64(deltaUJ) / float64(elapsed.Microseconds())
-	return uint64(watts), true, nil
+	return clampUint32(deltaUJ / uint64(elapsedUS)), nil
 }

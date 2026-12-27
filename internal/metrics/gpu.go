@@ -1,111 +1,140 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
-// This file is in charge of reading and populate all the metrics reade from the GPU:
-// GPU Temp
-// GPU usage
-// GPU frequency
-// GPU power
+var gpuHWMonDrivers = []string{"nouveau", "amdgpu", "xe", "i915"}
 
-// gpuTempReader truct will store gpu states for the reading
-type gpuTempReader struct {
+type gpuReader struct {
 	useNVML   bool
 	nvmlDev   nvml.Device
 	sysfsPath string
 }
 
-// Read GPU temperature in Celcius
-// create a new gpu reader checking if the user uses nvidia propieatary
-func newGPUTempReader(gpuIndex int) (*gpuTempReader, error) {
+func newGPUReader(gpuIndex int, hwmonGlobs []string) *gpuReader {
 	if ret := nvml.Init(); ret == nvml.SUCCESS {
 		dev, devRet := nvml.DeviceGetHandleByIndex(gpuIndex)
 		if devRet == nvml.SUCCESS {
 			if _, tempRet := dev.GetTemperature(nvml.TEMPERATURE_GPU); tempRet == nvml.SUCCESS {
-				return &gpuTempReader{useNVML: true, nvmlDev: dev}, nil
+				return &gpuReader{useNVML: true, nvmlDev: dev}
 			}
 		}
 		_ = nvml.Shutdown()
 	}
 
-	sysfsPath, err := findGPUHwmonTemp()
-	if err != nil {
-		return nil, fmt.Errorf("no NVML or sysfs GPU temp sensor found: %w", err)
-	}
-	return &gpuTempReader{useNVML: false, sysfsPath: sysfsPath}, nil
+	return newSysfsGPUReader(hwmonGlobs)
 }
 
-func (r *gpuTempReader) ReadGPUTempC() (int, error) {
+func newSysfsGPUReader(hwmonGlobs []string) *gpuReader {
+	sysfsPath, err := findHWMonFile(hwmonGlobs, gpuHWMonDrivers, "temp*_input")
+	if err != nil {
+		return nil
+	}
+	return &gpuReader{sysfsPath: sysfsPath}
+}
+
+func (r *gpuReader) snapshot() (deviceMetrics, error) {
+	if r == nil {
+		return deviceMetrics{}, nil
+	}
+
+	var m deviceMetrics
+	var errs []error
+
+	tempC, err := r.readTempC()
+	if err != nil {
+		errs = append(errs, fmt.Errorf("gpu temp: %w", err))
+	} else {
+		m.tempC = tempC
+	}
+
+	if r.useNVML {
+		if usage, err := r.readUsage(); err != nil {
+			errs = append(errs, fmt.Errorf("gpu usage: %w", err))
+		} else {
+			m.usage = usage
+		}
+
+		if freqMHz, err := r.readFreqMHz(); err != nil {
+			errs = append(errs, fmt.Errorf("gpu freq: %w", err))
+		} else {
+			m.freqMHz = freqMHz
+		}
+
+		if powerW, err := r.readPowerW(); err != nil {
+			errs = append(errs, fmt.Errorf("gpu power: %w", err))
+		} else {
+			m.powerW = powerW
+		}
+	}
+
+	return m, errors.Join(errs...)
+}
+
+func (r *gpuReader) readTempC() (uint32, error) {
 	if r.useNVML {
 		temp, ret := r.nvmlDev.GetTemperature(nvml.TEMPERATURE_GPU)
 		if ret != nvml.SUCCESS {
-			return 0, fmt.Errorf("nvml GetTemperature: %s", nvml.ErrorString(ret))
+			return 0, nvmlError("get temperature", ret)
 		}
-		return int(temp), nil
+		return temp, nil
 	}
 
-	data, err := os.ReadFile(r.sysfsPath)
-	if err != nil {
-		return 0, fmt.Errorf("read %s: %w", r.sysfsPath, err)
+	if r.sysfsPath == "" {
+		return 0, nil
 	}
-
-	milliC, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse temp from %s: %w", r.sysfsPath, err)
-	}
-
-	return int(milliC) / 1000.0, nil
+	return readMilliTempC(r.sysfsPath)
 }
 
-func (r *gpuTempReader) Close() error {
-	if r.useNVML {
-		if ret := nvml.Shutdown(); ret != nvml.SUCCESS {
-			return fmt.Errorf("nvml Shutdown: %s", nvml.ErrorString(ret))
-		}
+func (r *gpuReader) readUsage() (uint32, error) {
+	if !r.useNVML {
+		return 0, nil
+	}
+	util, ret := r.nvmlDev.GetUtilizationRates()
+	if ret != nvml.SUCCESS {
+		return 0, nvmlError("get utilization rates", ret)
+	}
+	return util.Gpu, nil
+}
+
+func (r *gpuReader) readFreqMHz() (uint32, error) {
+	if !r.useNVML {
+		return 0, nil
+	}
+	freq, ret := r.nvmlDev.GetClockInfo(nvml.CLOCK_GRAPHICS)
+	if ret != nvml.SUCCESS {
+		return 0, nvmlError("get clock info", ret)
+	}
+	return freq, nil
+}
+
+func (r *gpuReader) readPowerW() (uint32, error) {
+	if !r.useNVML {
+		return 0, nil
+	}
+	mw, ret := r.nvmlDev.GetPowerUsage()
+	if ret != nvml.SUCCESS {
+		return 0, nvmlError("get power usage", ret)
+	}
+	return (mw + 500) / 1000, nil
+}
+
+func (r *gpuReader) close() error {
+	if r == nil || !r.useNVML {
+		return nil
+	}
+	r.useNVML = false
+	r.nvmlDev = nil
+	if ret := nvml.Shutdown(); ret != nvml.SUCCESS {
+		return nvmlError("shutdown", ret)
 	}
 	return nil
 }
 
-func findGPUHwmonTemp() (string, error) {
-	patterns := []string{
-		"/sys/class/drm/card*/device/hwmon/hwmon*",
-		"/sys/class/hwmon/hwmon*",
-	}
-	gpuDrivers := map[string]bool{
-		"nouveau": true,
-		"amdgpu":  true,
-		"xe":      true,
-		"i915":    true,
-	}
-
-	for _, pat := range patterns {
-		dirs, err := filepath.Glob(pat)
-		if err != nil {
-			continue
-		}
-		for _, dir := range dirs {
-			nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
-			if err != nil {
-				continue
-			}
-			driver := strings.TrimSpace(string(nameBytes))
-			if !gpuDrivers[driver] {
-				continue
-			}
-			inputs, err := filepath.Glob(filepath.Join(dir, "temp*_input"))
-			if err == nil && len(inputs) > 0 {
-				return inputs[0], nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("no matching hwmon temp*_input found")
+func nvmlError(op string, ret nvml.Return) error {
+	return fmt.Errorf("nvml %s: %s", op, nvml.ErrorString(ret))
 }

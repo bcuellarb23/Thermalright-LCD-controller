@@ -1,62 +1,57 @@
 package hid
 
 import (
+	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
 const (
-	HeaderHex           = "dadbdcdd000000000000000000000000fc0000ff"
-	MinLEDStreamBytes   = 252
-	HIDPacketSize       = 64
-	Packet0PayloadBytes = HIDPacketSize - 20
+	// MinLEDStreamBytes is the minimum payload length (84 LEDs * 3 bytes) expected by the controller.
+	MinLEDStreamBytes = 252
+	// HIDPacketSize is the USB HID report payload size in bytes.
+	HIDPacketSize = 64
+	// Packet0HeaderBytes is the fixed header size at the start of packet 0.
+	Packet0HeaderBytes = 20
+	// Packet0PayloadBytes is the number of LED stream bytes carried in packet 0.
+	Packet0PayloadBytes = HIDPacketSize - Packet0HeaderBytes
 )
 
-func isHexByte(b byte) bool {
-	return (b >= '0' && b <= '9') ||
-		(b >= 'a' && b <= 'f') ||
-		(b >= 'A' && b <= 'F')
+// RGB represents a 24-bit R, G, B color triplet.
+type RGB [3]byte
+
+var packet0Header = [Packet0HeaderBytes]byte{
+	0xda, 0xdb, 0xdc, 0xdd,
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00,
+	0xfc, 0x00, 0x00, 0xff,
 }
 
-// ParseHexRGB converts a 6-character hex string into 3 RGB bytes.
-func ParseHexRGB(hexColor string) ([3]byte, error) {
+// ParseHexRGB converts a 6-character hex string (with optional leading '#') into an RGB triplet.
+func ParseHexRGB(hexColor string) (RGB, error) {
 	clean := strings.TrimPrefix(strings.TrimSpace(hexColor), "#")
-
-	// If hexColor is longer than 6 throw error
 	if len(clean) != 6 {
-		return [3]byte{}, fmt.Errorf("Invvalid 6-digit hex color %q", hexColor)
+		return RGB{}, fmt.Errorf("invalid 6-digit hex color %q", hexColor)
 	}
 
-	// Check chars are not hexbyte
-	for i := 0; i < 6; i++ {
-		if !isHexByte(clean[i]) {
-			return [3]byte{}, fmt.Errorf("Invalid 6-digit hex color %q", hexColor)
-		}
+	var rgb RGB
+	if _, err := hex.Decode(rgb[:], []byte(clean)); err != nil {
+		return RGB{}, fmt.Errorf("invalid 6-digit hex color %q: %w", hexColor, err)
 	}
-
-	val, err := strconv.ParseUint(clean, 16, 24)
-	if err != nil {
-		return [3]byte{}, err
-	}
-
-	// return the three bytes RGB
-	return [3]byte{
-		byte((val >> 16) & 0xFF),
-		byte((val >> 8) & 0xFF),
-		byte(val & 0xFF),
-	}, nil
+	return rgb, nil
 }
 
-// Build LEDS Stream builds the logical LED payload from active flags and resolved RGB colors.
-func BuildLEDStream(mask []int, colors [][3]byte) ([]byte, error) {
+// BuildLEDStream builds the logical LED payload from active flags and resolved RGB colors.
+// Inactive LEDs emit 0x000000; streams shorter than MinLEDStreamBytes are padded with 0xFF.
+func BuildLEDStream(mask []bool, colors []RGB) ([]byte, error) {
 	if len(mask) != len(colors) {
-		return nil, fmt.Errorf("Mask length (%d) does not match colors length (%d)", len(mask), len(colors))
+		return nil, fmt.Errorf("mask length (%d) does not match colors length (%d)", len(mask), len(colors))
 	}
 
 	stream := make([]byte, 0, max(len(mask)*3, MinLEDStreamBytes))
-	for i := range mask {
-		if mask[i] != 0 {
+	for i, on := range mask {
+		if on {
 			stream = append(stream, colors[i][0], colors[i][1], colors[i][2])
 		} else {
 			stream = append(stream, 0x00, 0x00, 0x00)
@@ -66,54 +61,34 @@ func BuildLEDStream(mask []int, colors [][3]byte) ([]byte, error) {
 	for len(stream) < MinLEDStreamBytes {
 		stream = append(stream, 0xFF)
 	}
-
 	return stream, nil
 }
 
-// EncodePackets splits the LED stream into packet0 (64 bytes) and 0x00- prefixed continuation packets.
-func EncodePackets(ledStream []byte) ([][]byte, error) {
-	header, err := decodeHexFixed(HeaderHex, 20)
-	if err != nil {
-		return nil, fmt.Errorf("Invalid header: %w", err)
-	}
-
-	// Packet 0: 20-byte header + up to 44 bytes of LED stream, zero-padded to 64 bytes.
+// EncodePackets splits an LED stream into packet 0 (64 bytes) and 0x00-prefixed continuation packets.
+func EncodePackets(ledStream []byte) [][]byte {
 	pkt0 := make([]byte, HIDPacketSize)
-	copy(pkt0[:20], header)
+	copy(pkt0[:Packet0HeaderBytes], packet0Header[:])
 	n0 := min(len(ledStream), Packet0PayloadBytes)
-	copy(pkt0[20:20+n0], ledStream[:n0])
+	copy(pkt0[Packet0HeaderBytes:Packet0HeaderBytes+n0], ledStream[:n0])
 
-	packets := [][]byte{pkt0}
 	if len(ledStream) <= Packet0PayloadBytes {
-		return packets, nil
+		return [][]byte{pkt0}
 	}
 
 	rem := ledStream[Packet0PayloadBytes:]
+	numCont := (len(rem) + HIDPacketSize - 1) / HIDPacketSize
+	packets := make([][]byte, 1, 1+numCont)
+	packets[0] = pkt0
+
 	for offset := 0; offset < len(rem); offset += HIDPacketSize {
 		end := min(offset+HIDPacketSize, len(rem))
 		chunk := rem[offset:end]
 
-		// Prefix each continuation chunk with 0x00 (matching '00' + 128 hex chars)
+		// Prefix each continuation chunk with report ID 0x00.
 		pkt := make([]byte, 1+len(chunk))
 		pkt[0] = 0x00
 		copy(pkt[1:], chunk)
 		packets = append(packets, pkt)
 	}
-
-	return packets, nil
-}
-
-func decodeHexFixed(hexStr string, expectedLen int) ([]byte, error) {
-	if len(hexStr) != expectedLen*2 {
-		return nil, fmt.Errorf("Expected %d hex chars, got %d", expectedLen*2, len(hexStr))
-	}
-	out := make([]byte, expectedLen)
-	for i := 0; i < expectedLen; i++ {
-		b, err := strconv.ParseUint(hexStr[i*2:i*2+2], 16, 8)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = byte(b)
-	}
-	return out, nil
+	return packets
 }
