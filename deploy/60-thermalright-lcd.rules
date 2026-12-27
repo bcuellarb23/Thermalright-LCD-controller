@@ -1,0 +1,2 @@
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="8001", GROUP="tr-lcd", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add|change", TEST=="energy_uj", RUN+="/usr/bin/chgrp powercap /sys%p/energy_uj", RUN+="/usr/bin/chmod 0440 /sys%p/energy_uj"
