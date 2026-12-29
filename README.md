@@ -1,11 +1,12 @@
-### Thermalright LCD Phantom spirit 120 digital
+# Thermalright LCD Phantom spirit 120 digital
+
 Hello User,
 
 This daemon (controller) has been designed to give support for your Thermalright Phantom Spirit 120 digital in Linux OS. This version supports most of the distributions that use the traditional paths where the metrics can be found. After looking on the web for a controller there wer not found any existent controller for this specific LCD; only one repository was found with a controller that supports multiple other kinds of LCDs but not for this specific one. 
 
 The project is written in Go due to its practicality, error handling, low memory consumption, speed, and single-binary compilation option; in the current version 1.0, you will find an organized structure. Let's start with the installation.
 
-# Intallation
+## Intallation
 
 Find the installation script inside the Scripts folder; this script, named install. sh, will be in charge of building the controller binary. Make sure you have cloned the repo and are in the root directory to start the script, and make sure you have Go installed on your machine. 
 
@@ -15,7 +16,7 @@ Execute the script as a normal user; run “./scripts/install.sh”, notice that
 
 To verify, use “systemctl status tr-lcd.service”; you might see active (running); this means the daemon is working. If the LCD is not working, try logging out and logging back in or start a new login session. 
 
-# Notes
+## Notes
 
 This version was built and tested in arch based Linux, and has not been tested in any other distribution.
 
