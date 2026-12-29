@@ -6,7 +6,7 @@ This daemon (controller) has been designed to give support for your Thermalright
 
 The project is written in Go due to its practicality, error handling, low memory consumption, speed, and single-binary compilation option; in the current version 1.0, you will find an organized structure. Let's start with the installation.
 
-## Intallation
+## Installation
 
 Find the installation script inside the Scripts folder; this script, named install. sh, will be in charge of building the controller binary. Make sure you have cloned the repo and are in the root directory to start the script, and make sure you have Go installed on your machine. 
 
