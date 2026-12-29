@@ -12,7 +12,7 @@ Find the installation script inside the Scripts folder; this script, named insta
 
 Make the installer executable so you can invoke it directly; use “chmod +x scripts/install.sh”; this line must exit with 0; then check the file is executable with “ls -l scripts/install.sh”. This line must show x for executable. 
 
-Execute the script as a normal user; run “./scripts/install.sh”, notice that you will be promted to input your user password; this is to create the needed rules for the daemon to write and access the LCD; for more information about rules, check “deploy/60-thermalright-lcd.rules”; after the script is installed the deamon should be running.
+Execute the script as a normal user; run “./scripts/install.sh”, notice that you will be prompted to input your user password; this is to create the needed rules for the daemon to write and access the LCD; for more information about rules, check “deploy/60-thermalright-lcd.rules”; after the script is installed, the daemon should be running.
 
 To verify, use “systemctl status tr-lcd.service”; you might see active (running); this means the daemon is working. If the LCD is not working, try logging out and logging back in or start a new login session. 
 
